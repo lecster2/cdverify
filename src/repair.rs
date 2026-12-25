@@ -17,6 +17,7 @@
 //! Each track is also compared with the entries' track CRCs, so that what
 //! CTDB says about it (as ripped, and once repaired) can be shown per track.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -76,6 +77,10 @@ pub struct RepairPlan {
     /// As the parity search finds it (not [`CtdbMatch`]'s sign).
     pub offset: i64,
     pub fixes: Vec<Fix>,
+    /// The confidence of the entry the rip matches exactly, if it does: the
+    /// repair outvotes it (see [`Analysis::distrust_below`]).
+    #[serde(default)]
+    pub against: Option<u32>,
     /// CRC32 of the audio checked, up to each track boundary: writing the
     /// plan out checks the files still have it (empty in plans cached by
     /// older versions, which aren't written out but checked again).
@@ -258,7 +263,7 @@ pub struct Analysis {
     bound_crcs: Vec<u32>,
     /// Exact matches below this confidence don't count when a more
     /// confident entry can be repaired to: they may be this rip's own
-    /// submission (see [`Analysis::distrust_below`]).
+    /// submission, or share its errors (see [`Analysis::distrust_below`]).
     distrust_below: u32,
     /// The entries that give track CRCs, for [`Analysis::tracks`].
     track_matches: Vec<TrackMatches>,
@@ -344,11 +349,7 @@ impl Analysis {
                 samples,
                 tracks,
                 ..
-            }) => format!(
-                "Repairable: {samples} samples differ in track{} {} (CTDB confidence {confidence})",
-                if tracks.len() == 1 { "" } else { "s" },
-                join_numbers(tracks)
-            ),
+            }) => describe_repair(*samples, tracks, *confidence, self.matched()),
             _ => {
                 let reasons: Vec<String> = self
                     .statuses
@@ -391,6 +392,18 @@ impl Analysis {
             } => Some((confidence, offset)),
             _ => None,
         }
+    }
+
+    /// The confidence of the entry the rip matches exactly, even if the
+    /// match gives way to a repair.
+    fn matched(&self) -> Option<u32> {
+        self.statuses
+            .iter()
+            .filter_map(|s| match s {
+                EntryStatus::Verified { confidence, .. } => Some(*confidence),
+                _ => None,
+            })
+            .max()
     }
 
     /// The position in `statuses` of the [`verified`](Self::verified) entry.
@@ -505,17 +518,12 @@ impl Analysis {
         let Some((a, b)) = self.verified_window() else {
             return Vec::new();
         };
-        let last = self.bounds.len().saturating_sub(2);
         let mut blind = Vec::new();
         for &(k, offset) in mismatched {
-            let (Some(&start), Some(&end)) = (self.bounds.get(k), self.bounds.get(k + 1)) else {
+            let Some(checked) = self.checked_frames(k, offset) else {
                 return Vec::new();
             };
-            // The frames AccurateRip checks, as in `crc::OffsetAccum`.
-            let from = start + if k == 0 { SKIP_FRAMES - 1 } else { 0 };
-            let to = end.saturating_sub(if k == last { SKIP_FRAMES } else { 0 });
-            let (from, to) = (from as i64 + offset, to as i64 + offset);
-            if from >= a as i64 && to <= b as i64 {
+            if checked.start >= a as i64 && checked.end <= b as i64 {
                 return Vec::new();
             }
             blind.push(k as u32 + 1);
@@ -523,11 +531,44 @@ impl Analysis {
         blind
     }
 
-    /// Stops an exact match below confidence `conf` from ruling out a repair
-    /// toward a more confident entry: for when AccurateRip says the rip has
-    /// errors, so a weak entry it matches is probably its own submission.
-    pub fn distrust_below(&mut self, conf: u32) {
-        self.distrust_below = conf;
+    /// The frames of the rip AccurateRip checks for track `k` at `offset`,
+    /// as in `crc::OffsetAccum`.
+    fn checked_frames(&self, k: usize, offset: i64) -> Option<Range<i64>> {
+        let (&start, &end) = (self.bounds.get(k)?, self.bounds.get(k + 1)?);
+        let last = self.bounds.len().saturating_sub(2);
+        let from = start + if k == 0 { SKIP_FRAMES - 1 } else { 0 };
+        let to = end.saturating_sub(if k == last { SKIP_FRAMES } else { 0 });
+        Some(from as i64 + offset..to as i64 + offset)
+    }
+
+    /// Stops a weak exact match from ruling out a repair toward a more
+    /// confident entry: for when AccurateRip finds errors in the rip, in the
+    /// tracks `mismatched` (as `(index, offset)`). A match below confidence
+    /// `conf` is probably the rip's own submission. Any other gives way to a
+    /// repair of just what AccurateRip finds wrong, if the repair's entry
+    /// has at least twice its confidence: both databases then speak against
+    /// the few submissions with the rip's audio, which share its errors
+    /// rather than being another version of the disc.
+    pub fn distrust_below(&mut self, conf: u32, mismatched: &[(usize, i64)]) {
+        let outvoted = self
+            .plan()
+            .filter(|(_, _, fixes)| self.only_changes(fixes, mismatched))
+            .map_or(0, |(confidence, ..)| confidence / 2 + 1);
+        self.distrust_below = conf.max(outvoted);
+    }
+
+    /// Whether `fixes` change nothing but what AccurateRip checks in the
+    /// tracks `mismatched` (as `(index, offset)`).
+    fn only_changes(&self, fixes: &[Fix], mismatched: &[(usize, i64)]) -> bool {
+        let wrong: Vec<Range<i64>> = mismatched
+            .iter()
+            .filter_map(|&(k, offset)| self.checked_frames(k, offset))
+            .collect();
+        !fixes.is_empty()
+            && fixes.iter().all(|f| {
+                let frame = f.word as i64 / 2;
+                wrong.iter().any(|w| w.contains(&frame))
+            })
     }
 
     /// The corrections that make the rip match CTDB: none if it already
@@ -567,6 +608,7 @@ impl Analysis {
             confidence: *confidence,
             offset: *offset,
             fixes: fixes.clone(),
+            against: self.matched(),
             bound_crcs: self.bound_crcs.clone(),
         })
     }
@@ -1153,7 +1195,8 @@ pub fn affected_tracks(bounds: &[u64], fixes: &[Fix]) -> Vec<u32> {
 /// Checks the album against CTDB's parity and, if it's repairable and `dest`
 /// is given, writes corrected copies of the affected tracks there. Returns
 /// the outcome and a one-line description.
-/// An exact match below `distrust_below` doesn't stop a repair toward a more
+/// An exact match below `distrust_below`, or outvoted by a repair of just the
+/// `mismatched` tracks (see [`finish`]), doesn't stop a repair toward a more
 /// confident entry (see [`Analysis::distrust_below`]).
 /// With `slip`, a sample slip AccurateRip found, the album is realigned
 /// first (see [`slip`](crate::slip)); failing that, with `realign`, its
@@ -1191,7 +1234,7 @@ pub fn run(
             progress,
         ) {
             Ok(mut a) => {
-                a.distrust_below(distrust_below);
+                a.distrust_below(distrust_below, mismatched);
                 // Only an entry too weak to trust (maybe this rip's own
                 // submission) matches: realigned, it may match a better one.
                 if let Some(plan) = realign
@@ -1232,6 +1275,24 @@ pub fn with_realign(
         (Outcome::Failed, ..) => first,
         second => second,
     }
+}
+
+/// What a repair to an entry of `confidence` changes, `against` the
+/// confidence of the entry the rip matches exactly, if it does.
+fn describe_repair(
+    samples: usize,
+    tracks: &[u32],
+    confidence: u32,
+    against: Option<u32>,
+) -> String {
+    let against = against.map_or(String::new(), |c| {
+        format!(", against {c} for the audio as ripped")
+    });
+    format!(
+        "Repairable: {samples} samples differ in track{} {} (CTDB confidence {confidence}{against})",
+        if tracks.len() == 1 { "" } else { "s" },
+        join_numbers(tracks)
+    )
 }
 
 /// Track numbers as a list: "3, 12".
@@ -1333,6 +1394,8 @@ pub fn write_planned(
         Ok(b) => b,
         Err(e) => return failed(&e),
     };
+    let (samples, tracks) = (plan.fixes.len(), affected_tracks(&bounds, &plan.fixes));
+    let summary = describe_repair(samples, &tracks, plan.confidence, plan.against);
     let analysis = Analysis {
         entry_tocs: Vec::new(),
         plan_index: Some(0),
@@ -1342,8 +1405,8 @@ pub fn write_planned(
         statuses: vec![EntryStatus::Repairable {
             confidence: plan.confidence,
             offset: plan.offset,
-            samples: plan.fixes.len(),
-            tracks: affected_tracks(&bounds, &plan.fixes),
+            samples,
+            tracks,
         }],
         md5_mismatch: false,
         plan: Some((plan.confidence, plan.offset, plan.fixes.clone())),
@@ -1351,7 +1414,7 @@ pub fn write_planned(
         bound_crcs: plan.bound_crcs.clone(),
         distrust_below: 0,
     };
-    let (outcome, msg) = write(job, &analysis, dest, &analysis.summary(), progress);
+    let (outcome, msg) = write(job, &analysis, dest, &summary, progress);
     (outcome, msg, analysis.entry())
 }
 
@@ -1732,12 +1795,12 @@ mod tests {
                 .starts_with("Matches CTDB exactly (confidence 1")
         );
         // Distrusted, the weak match gives way to the repair.
-        analysis.distrust_below(2);
+        analysis.distrust_below(2, &[]);
         assert_eq!(analysis.toc(), Some("0:100:-300:400"));
-        assert!(
-            analysis
-                .summary()
-                .starts_with("Repairable: 32 samples differ in track 5 (CTDB confidence 2)")
+        assert_eq!(
+            analysis.summary(),
+            "Repairable: 32 samples differ in track 5 \
+             (CTDB confidence 2, against 1 for the audio as ripped)"
         );
         // Two exact matches as confident: the rip's own layout, compared
         // first, settles it.
@@ -1855,6 +1918,76 @@ mod tests {
         let mut a = a;
         a.statuses.clear();
         assert!(a.blind_tracks(&[(0, -1000)]).is_empty());
+    }
+
+    #[test]
+    fn a_repair_of_what_accuraterip_finds_wrong_outvotes_a_weak_match() {
+        // A State of Trance Classics Vol. 10, disc 4: a flipped bit in track
+        // 1. Two CTDB submissions have it too, 17 don't, and AccurateRip,
+        // which has the disc at offset +6, finds an error in that track.
+        let flipped = |frame: usize| Fix {
+            word: frame * 2 + 1,
+            diff: 0x80,
+        };
+        let analysis = |matched: u32, frames: &[usize]| {
+            let fixes: Vec<Fix> = frames.iter().map(|&f| flipped(f)).collect();
+            let bounds = [0, 100_000, 200_000, 300_000];
+            let mut a = verified(&bounds, (5880, 300_000 - 8232));
+            a.statuses = vec![
+                EntryStatus::Repairable {
+                    confidence: 17,
+                    offset: 0,
+                    samples: fixes.len(),
+                    tracks: affected_tracks(&bounds, &fixes),
+                },
+                EntryStatus::Verified {
+                    confidence: matched,
+                    offset: 0,
+                    window: (5880, 300_000 - 8232),
+                },
+            ];
+            a.plan_index = Some(0);
+            a.plan = Some((17, 0, fixes));
+            a
+        };
+        let mut a = analysis(2, &[50_000]);
+        // The match alone would leave the track to AccurateRip, which can't
+        // repair it.
+        assert_eq!(a.outcome(), Outcome::Verified);
+        assert_eq!(a.blind_tracks(&[(0, 6)]), vec![1]);
+        a.distrust_below(2, &[(0, 6)]);
+        assert_eq!(a.outcome(), Outcome::Repairable);
+        assert!(a.blind_tracks(&[(0, 6)]).is_empty());
+        assert_eq!(a.entry(), Some(CtdbMatch::new(17, 0)));
+        let plan = a.repair_plan().unwrap();
+        assert_eq!((plan.fixes.len(), plan.against), (1, Some(2)));
+        assert!(a.entries()[0].settles && !a.entries()[1].settles);
+        assert_eq!(
+            a.summary(),
+            "Repairable: 1 samples differ in track 1 \
+             (CTDB confidence 17, against 2 for the audio as ripped)"
+        );
+
+        let outcome = |matched, frames: &[usize], mismatched: &[(usize, i64)]| {
+            let mut a = analysis(matched, frames);
+            a.distrust_below(2, mismatched);
+            a.outcome()
+        };
+        // It takes AccurateRip finding errors, and in what the repair changes.
+        assert_eq!(outcome(2, &[50_000], &[]), Outcome::Verified);
+        assert_eq!(outcome(2, &[50_000], &[(1, 6)]), Outcome::Verified);
+        // A repair that changes audio AccurateRip confirms is another version
+        // of the disc.
+        let both = [50_000, 150_000];
+        assert_eq!(outcome(2, &both, &[(0, 6)]), Outcome::Verified);
+        assert_eq!(outcome(2, &both, &[(0, 6), (1, 6)]), Outcome::Repairable);
+        // So may a match with more than half of the repair's confidence be.
+        assert_eq!(outcome(8, &[50_000], &[(0, 6)]), Outcome::Repairable);
+        assert_eq!(outcome(9, &[50_000], &[(0, 6)]), Outcome::Verified);
+        // AccurateRip's track 1 ends 6 frames into the rip's track 2.
+        assert_eq!(outcome(2, &[100_005], &[(0, 6)]), Outcome::Repairable);
+        assert_eq!(outcome(2, &[100_006], &[(0, 6)]), Outcome::Verified);
+        assert_eq!(outcome(2, &[100_005], &[(0, 0)]), Outcome::Verified);
     }
 
     fn crc(bytes: &[u8]) -> u32 {

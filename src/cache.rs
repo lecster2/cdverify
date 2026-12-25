@@ -428,7 +428,7 @@ mod tests {
             offset_range: None,
             realign: None,
             slips_version: 2,
-            ctdb_edges: true,
+            ctdb_weighed: true,
             concealed: true,
             ar_offset: None,
             ctdb_match: None,
@@ -453,6 +453,7 @@ mod tests {
             confidence: 2,
             offset: -18,
             fixes: Vec::new(),
+            against: Some(2),
             bound_crcs: vec![1, 2],
         };
         let mut a = album(false);

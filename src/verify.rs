@@ -217,9 +217,10 @@ pub struct AlbumResult {
     #[serde(default)]
     pub slips_version: u32,
     /// Exact CTDB matches were weighed against the ends of the disc that
-    /// CTDB's CRC32 leaves out (false for older cache entries).
+    /// CTDB's CRC32 leaves out, and against repairs to more confident
+    /// entries (false for older cache entries).
     #[serde(default)]
-    pub ctdb_edges: bool,
+    pub ctdb_weighed: bool,
     /// Errors the drive concealed were looked for before finding too much
     /// damage to repair (false for older cache entries).
     #[serde(default)]
@@ -364,7 +365,7 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
         offset_range: None,
         realign: None,
         slips_version: SLIPS_VERSION,
-        ctdb_edges: true,
+        ctdb_weighed: true,
         concealed: true,
         ar_offset: None,
         ctdb_match: None,
@@ -1136,15 +1137,16 @@ pub fn cached_valid(albums: &[AlbumResult], opts: &Options) -> bool {
             })
 }
 
-/// Whether an album with ripping errors was let off by an exact CTDB match
-/// before such matches were weighed against the ends of the disc that
-/// CTDB doesn't check. In --ar-first mode that's the album itself; a
-/// CTDB-first result shows it in the other mode's (`--ar-first`) results.
+/// Whether an exact CTDB match settled an album AccurateRip finds errors in
+/// before such matches were weighed against the ends of the disc that CTDB
+/// doesn't check and against repairs to more confident entries. In --ar-first
+/// mode that's the album itself; a CTDB-first result shows it in the other
+/// mode's (`--ar-first`) results.
 pub fn stale_ctdb_match(albums: &[AlbumResult]) -> bool {
     albums.iter().any(|a| {
-        !a.ctdb_edges
-            && a.verdict == Verdict::RipErrors
-            && a.repair_outcome == Some(Outcome::Verified)
+        !a.ctdb_weighed
+            && (a.verdict == Verdict::RipErrors || a.reason.contains(CTDB_OUTVOTES))
+            && matches!(a.repair_outcome, Some(Outcome::Verified | Outcome::Blind))
     })
 }
 
@@ -1358,7 +1360,7 @@ fn verify_ctdb_first_inner(
             // So a more confident entry can be repaired to.
             let (mut outcome, mut msg, mut entry) = match analysis.as_mut() {
                 Ok(a) if ar.verdict == Verdict::RipErrors => {
-                    a.distrust_below(weak_ctdb_below(opts));
+                    a.distrust_below(weak_ctdb_below(opts), &ar.mismatched());
                     // The repair may now go to another layout's entry.
                     if let Some(t) = a.toc() {
                         ar.ctdb_toc = Some(t.to_string());
@@ -1426,21 +1428,32 @@ fn verify_ctdb_first_inner(
         }
     }
 
-    // CTDB's CRC32 leaves out the ends of the disc, which AccurateRip checks
-    // in the first and last tracks. If every track AccurateRip finds errors
-    // in reaches into them, the match can't vouch for those tracks (a rip
-    // with its last samples zeroed matches CTDB exactly): AccurateRip has
-    // the final word.
+    // Where AccurateRip finds errors, it has the final word if the match
+    // can't vouch for those tracks:
+    // - A repair of just them, to an entry with at least twice the match's
+    //   confidence, outvotes it (see `Analysis::distrust_below`).
+    // - CTDB's CRC32 leaves out the ends of the disc, which AccurateRip checks
+    //   in the first and last tracks, and every one of them reaches into
+    //   those (a rip with its last samples zeroed matches CTDB exactly).
     if let (Some(ar), Ok(a)) = (
         ar.filter(|a| a.verdict == Verdict::RipErrors),
-        analysis.as_ref(),
-    ) && !a.blind_tracks(&ar.mismatched()).is_empty()
-    {
-        let mut ar = accuraterip(job, db, opts, Some(ar), progress);
-        let checked = repair::finish(job, a, dest, &ar.mismatched());
-        ar.reason = format!("{}; {}", ar.reason, checked.0.verdict_note());
-        set_ctdb(&mut ar, toc, &checked, Some(a));
-        return (ar, Some(checked));
+        analysis.as_mut(),
+    ) {
+        let mismatched = ar.mismatched();
+        a.distrust_below(0, &mismatched);
+        if a.verified().is_none() || !a.blind_tracks(&mismatched).is_empty() {
+            let mut ar = accuraterip(job, db, opts, Some(ar), progress);
+            // The repair may go to another layout's entry.
+            let toc = a.toc().map_or(toc, String::from);
+            let checked = repair::finish(job, a, dest, &mismatched);
+            ar.reason = format!("{}; {}", ar.reason, checked.0.verdict_note());
+            set_ctdb(&mut ar, toc, &checked, Some(&*a));
+            // Not written: the plan is kept for --repair, as above.
+            if checked.0 == Outcome::Repairable {
+                ar.repair_plan = a.repair_plan();
+            }
+            return (ar, Some(checked));
+        }
     }
 
     // An image's layout comes from its CUE sheet (or a hidden track's file):
@@ -2639,6 +2652,42 @@ mod tests {
         assert!(cached_valid(std::slice::from_ref(&a), &opts));
         a.tracks[1].disputed = None;
         assert!(!cached_valid(&[a], &opts));
+    }
+
+    #[test]
+    fn rechecks_matches_not_weighed_against_repairs() {
+        let opts = Options {
+            min_confidence: 1,
+            use_tags: true,
+            offset_range: 2939,
+            max_candidates: 4,
+            use_ctdb: true,
+            ctdb_first: false,
+            ctdb_only: false,
+        };
+        let valid = |a: &AlbumResult| cached_valid(std::slice::from_ref(a), &opts);
+        // An exact match on an album AccurateRip finds errors in, whether it
+        // left them standing, couldn't vouch for them or outvoted them.
+        let stands = lone_bad_submission();
+        let mut blind = lone_bad_submission();
+        blind.repair_outcome = Some(Outcome::Blind);
+        let mut outvotes = lone_bad_submission();
+        assert!(ctdb_outvotes(&mut outvotes, (4, 0), 2));
+        for mut a in [stands, blind, outvotes] {
+            assert!(valid(&a));
+            a.ctdb_weighed = false;
+            assert!(!valid(&a), "{:?}: {}", a.repair_outcome, a.reason);
+        }
+        // Nothing to weigh: AccurateRip agrees, or there was no exact match.
+        let mut a = lone_bad_submission();
+        a.ctdb_weighed = false;
+        a.repair_outcome = Some(Outcome::NotRepairable);
+        assert!(valid(&a));
+        a.repair_outcome = Some(Outcome::Verified);
+        a.verdict = Verdict::Accurate;
+        a.reason = "Accurate".into();
+        a.tracks.clear();
+        assert!(valid(&a));
     }
 
     #[test]
